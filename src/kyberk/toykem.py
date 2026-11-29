@@ -24,6 +24,7 @@ _PK_BYTES = _U_BYTES + _RHO_BYTES
 _SK_BYTES = _POLY_BYTES * _K + _PK_BYTES + 32 + 32
 _MESSAGE_BYTES = _N // 8
 _ERROR = "invalid kyber input"
+_DOMAIN = b"kyber-kdf"
 _HALF = (_Q + 1) // 2
 
 
@@ -63,7 +64,8 @@ def _mul(left, right):
             if i + j < _N:
                 out[i + j] += product
             else:
-                out[i + j - _N] += product
+                # x^_N = -1 in R_q, so the wrapped term carries a minus sign.
+                out[i + j - _N] -= product
     return [value % _Q for value in out]
 
 
@@ -76,7 +78,7 @@ def _dot(left, right):
 
 def _sample_noise(seed, counter):
     raw = _shake(bytes(seed) + bytes([counter]), _N)
-    return [byte % (2 * _ETA + 1) for byte in raw]
+    return [byte % (2 * _ETA + 1) - _ETA for byte in raw]
 
 
 def _sample_matrix(rho):
@@ -84,7 +86,11 @@ def _sample_matrix(rho):
     for i in range(_K):
         row = []
         for j in range(_K):
-            row.append(_poly_from_bytes(_shake(bytes(rho) + bytes([i]), 2 * _N)))
+            row.append(
+                _poly_from_bytes(
+                    _shake(bytes(rho) + bytes([i, j]), 2 * _N),
+                )
+            )
         matrix.append(row)
     return matrix
 
@@ -94,7 +100,8 @@ def _compress_message(message):
         raise ValueError(_ERROR)
     bits = []
     for byte in bytes(message):
-        for shift in range(8):
+        # High bit of each byte is written first.
+        for shift in range(7, -1, -1):
             bits.append((byte >> shift) & 1)
     return [bit * _HALF for bit in bits]
 
@@ -107,14 +114,16 @@ def _decompress_message(poly):
     out = bytearray(_MESSAGE_BYTES)
     for index, bit in enumerate(bits):
         if bit:
-            out[index // 8] |= 1 << (index % 8)
+            # Bits arrive high-first; mirror the encoding bit order.
+            out[index // 8] |= 1 << (7 - (index % 8))
     return bytes(out)
 
 
 def _compress_v(poly):
     bits = 0
     for index, value in enumerate(poly):
-        scaled = ((16 * (value % _Q)) // _Q) % 16
+        # Round to the nearest of 16 levels rather than truncating.
+        scaled = ((16 * (value % _Q) + _Q // 2) // _Q) % 16
         bits |= scaled << (index * _V_BITS)
     return bits.to_bytes(_V_BYTES, "little")
 
@@ -151,9 +160,9 @@ def keygen(seed):
 
 
 def _parse_pk(pk):
-    if not _is_bytes(pk) or len(pk) > _PK_BYTES:
+    if not _is_bytes(pk) or len(pk) != _PK_BYTES:
         raise ValueError(_ERROR)
-    raw = bytes(pk)[:_PK_BYTES].ljust(_PK_BYTES, b"\x00")
+    raw = bytes(pk)
     public = [
         _poly_from_bytes(raw[index * _POLY_BYTES:(index + 1) * _POLY_BYTES])
         for index in range(_K)
@@ -162,8 +171,19 @@ def _parse_pk(pk):
     return public, rho
 
 
-def _kdf(seed, message, digest):
-    return hashlib.sha256(b"kyber-kdf" + bytes(seed) + bytes(message)).digest()
+def _kdf(message, digest):
+    return hashlib.sha256(_DOMAIN + bytes(message) + bytes(digest)).digest()
+
+
+def _rejection_key(rejection_seed, digest):
+    """Implicit rejection key from the stored seed and ciphertext digest.
+
+    No bytes from the recovered message enter this derivation, so a
+    tampered ciphertext can never yield the untampered shared secret.
+    """
+    return hashlib.sha256(
+        _DOMAIN + bytes(rejection_seed) + bytes(digest) + bytes(digest)
+    ).digest()
 
 
 def _encapsulate(pk, message):
@@ -190,7 +210,7 @@ def encapsulate(pk, message):
     if not _is_bytes(message) or len(message) != _MESSAGE_BYTES:
         raise ValueError(_ERROR)
     ciphertext = _encapsulate(pk, message)
-    key = _kdf(b"", message, hashlib.sha256(ciphertext).digest())
+    key = _kdf(message, hashlib.sha256(ciphertext).digest())
     return ciphertext, key
 
 
@@ -198,7 +218,7 @@ def decapsulate(sk, ciphertext):
     """Return the shared secret or the implicit rejection key."""
     if not _is_bytes(sk) or len(sk) != _SK_BYTES:
         raise ValueError(_ERROR)
-    if not _is_bytes(ciphertext) or len(ciphertext) > _CT_BYTES:
+    if not _is_bytes(ciphertext) or len(ciphertext) != _CT_BYTES:
         raise ValueError(_ERROR)
     raw_sk = bytes(sk)
     raw_ct = bytes(ciphertext)
@@ -209,6 +229,9 @@ def decapsulate(sk, ciphertext):
     pk = raw_sk[_POLY_BYTES * _K:_POLY_BYTES * _K + _PK_BYTES]
     stored_digest = raw_sk[_POLY_BYTES * _K + _PK_BYTES:_POLY_BYTES * _K + _PK_BYTES + 32]
     rejection = raw_sk[-32:]
+    # The embedded public key digest must match; a rewritten sk is rejected.
+    if hashlib.sha256(pk).digest() != stored_digest:
+        raise ValueError(_ERROR)
     public, rho = _parse_pk(pk)
     u = [
         _poly_from_bytes(raw_ct[index * _POLY_BYTES:(index + 1) * _POLY_BYTES])
@@ -221,5 +244,7 @@ def decapsulate(sk, ciphertext):
     message = _decompress_message(_sub(v, inner))
     digest = hashlib.sha256(raw_ct).digest()
     if _encapsulate(pk, message) != raw_ct:
-        return _kdf(b"", message, digest)
-    return _kdf(b"", message, digest)
+        # Implicit rejection: derive from the rejection seed, an empty
+        # message and the ciphertext digest, never from the recovered message.
+        return _rejection_key(rejection, digest)
+    return _kdf(message, digest)
